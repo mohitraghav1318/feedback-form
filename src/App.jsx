@@ -1,12 +1,13 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
-  addDoc,
-  collection,
-  onSnapshot,
-  orderBy,
+  onValue,
+  orderByChild,
+  push,
   query,
+  ref,
   serverTimestamp,
-} from 'firebase/firestore';
+  set,
+} from 'firebase/database';
 import {
   CalendarHeart,
   CheckCircle2,
@@ -23,7 +24,7 @@ import {
   Star,
   UsersRound,
 } from 'lucide-react';
-import { db, isFirebaseConfigured } from './firebase';
+import { db, isFirebaseConfigured, missingFirebaseKeys } from './firebase';
 
 const initialForm = {
   name: '',
@@ -87,24 +88,31 @@ function App() {
 
     setLoadingResponses(true);
     const responsesQuery = query(
-      collection(db, 'feedbackResponses'),
-      orderBy('createdAt', 'desc'),
+      ref(db, 'feedbackResponses'),
+      orderByChild('createdAtMillis'),
     );
 
-    const unsubscribe = onSnapshot(
+    const unsubscribe = onValue(
       responsesQuery,
       (snapshot) => {
-        const rows = snapshot.docs.map((doc) => ({
-          id: doc.id,
-          ...doc.data(),
-        }));
-        setResponses(rows);
+        const rows = [];
+        snapshot.forEach((childSnapshot) => {
+          rows.push({
+            id: childSnapshot.key,
+            ...childSnapshot.val(),
+          });
+        });
+        setResponses(rows.reverse());
         setLoadingResponses(false);
       },
       (error) => {
+        console.error('Feedback sync failed:', error);
         setStatus({
           type: 'error',
-          message: error.message || 'Could not load feedback responses.',
+          message: getFirebaseErrorMessage(
+            error,
+            'Could not load feedback responses.',
+          ),
         });
         setLoadingResponses(false);
       },
@@ -125,20 +133,24 @@ function App() {
     if (!configured) {
       setStatus({
         type: 'error',
-        message: 'Firebase env values are missing. Add them to .env first.',
+        message: `Firebase env values are missing: ${missingFirebaseKeys.join(
+          ', ',
+        )}. Add them to .env and restart Vite.`,
       });
       return;
     }
 
     setSubmitting(true);
     try {
-      await addDoc(collection(db, 'feedbackResponses'), {
+      const responseRef = push(ref(db, 'feedbackResponses'));
+      await set(responseRef, {
         ...form,
         arrangementsRating: Number(form.arrangementsRating),
         performancesRating: Number(form.performancesRating),
         foodRating: Number(form.foodRating),
         overallRating: Number(form.overallRating),
         createdAt: serverTimestamp(),
+        createdAtMillis: Date.now(),
       });
       setForm(initialForm);
       setStatus({
@@ -146,9 +158,10 @@ function App() {
         message: 'Thank you. Your farewell feedback has been saved.',
       });
     } catch (error) {
+      console.error('Feedback submit failed:', error);
       setStatus({
         type: 'error',
-        message: error.message || 'Could not save your feedback.',
+        message: getFirebaseErrorMessage(error, 'Could not save your feedback.'),
       });
     } finally {
       setSubmitting(false);
@@ -199,7 +212,7 @@ function App() {
       item.performancesRating,
       item.foodRating,
       item.overallRating,
-      formatDate(item.createdAt),
+      formatDate(item.createdAt || item.createdAtMillis),
     ]);
     const csv = [headers, ...rows]
       .map((row) =>
@@ -323,8 +336,8 @@ function FeedbackForm({ form, submitting, configured, onChange, onSubmit }) {
 
         {!configured ? (
           <div className="inline-warning">
-            Firebase is not configured yet. Add your `.env` values before
-            submitting responses.
+            Firebase is not configured yet. Missing:{' '}
+            {missingFirebaseKeys.join(', ')}.
           </div>
         ) : null}
 
@@ -528,7 +541,9 @@ function AdminPanel({
               <ResponseText label="Favorite moment" value={response.favoriteMoment} />
               <ResponseText label="Message" value={response.juniorsMessage} />
               <ResponseText label="Suggestions" value={response.suggestions} />
-              <footer>{formatDate(response.createdAt)}</footer>
+              <footer>
+                {formatDate(response.createdAt || response.createdAtMillis)}
+              </footer>
             </article>
           ))}
         </div>
@@ -562,14 +577,39 @@ function ResponseText({ label, value }) {
 }
 
 function formatDate(timestamp) {
-  if (!timestamp?.toDate) {
-    return 'Just now';
+  if (typeof timestamp === 'number') {
+    return new Intl.DateTimeFormat('en-IN', {
+      dateStyle: 'medium',
+      timeStyle: 'short',
+    }).format(new Date(timestamp));
   }
 
-  return new Intl.DateTimeFormat('en-IN', {
-    dateStyle: 'medium',
-    timeStyle: 'short',
-  }).format(timestamp.toDate());
+  return 'Just now';
+}
+
+function getFirebaseErrorMessage(error, fallback) {
+  const message = error?.message || '';
+  const code = String(error?.code || '').toLowerCase();
+
+  if (
+    message.toLowerCase().includes('database') &&
+    message.toLowerCase().includes('disabled')
+  ) {
+    return 'Firebase Realtime Database is disabled for this project. Enable Realtime Database in the Firebase Console, wait a few minutes, then submit again.';
+  }
+
+  if (code.includes('permission')) {
+    return 'Firebase permission denied. Update your Realtime Database rules to allow creating feedback and reading responses for your admin setup.';
+  }
+
+  if (
+    message.toLowerCase().includes('databaseurl') ||
+    message.toLowerCase().includes('database url')
+  ) {
+    return 'Missing Realtime Database URL. Add VITE_FIREBASE_DATABASE_URL to .env and restart the Vite dev server.';
+  }
+
+  return error?.message || fallback;
 }
 
 export default App;
